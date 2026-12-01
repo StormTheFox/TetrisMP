@@ -9,6 +9,7 @@ import asyncio
 import json
 import uuid
 import hashlib
+import socket
 from queue import Queue, Empty
 from typing import Dict, Any, Optional, List, Tuple, Set
 from rich.console import Console
@@ -2040,9 +2041,31 @@ class Game:
                 }
                 for p in self.players
             }
-            self.network_client = NetworkClient(host, port, room_name, is_host, player_info, client_id=self.client_id)
-            self.network_client.start()
+            network_mode = self.settings.get("network_mode")
+            self.network_start_error = ""
+            if network_mode == "lan" and is_host:
+                self.embedded_server = EmbeddedRoomServer(port=port)
+                try:
+                    self.embedded_server.start()
+                    port = self.embedded_server.port
+                    self.settings["server_port"] = port
+                    host = "127.0.0.1"
+                except Exception as exc:
+                    self.embedded_server = None
+                    self.network_start_error = f"Не удалось запустить LAN-хост: {exc}"
+                    Log.error(self.network_start_error)
+            else:
+                self.embedded_server = None
+            self.network_client = NetworkClient(
+                host, port, room_name, is_host, player_info,
+                client_id=self.client_id,
+                auto_discover=(network_mode == "lan" and not is_host),
+            )
+            if not self.network_start_error:
+                self.network_client.start()
             self.remote_player_boards = {}
+            self._network_page_started = time.time()
+            self._network_page = 0
 
         self.screen = pygame.display.set_mode((self.layout_width, self.layout_height))
         pygame.display.set_caption("Tetris MP")
@@ -2200,6 +2223,9 @@ class Game:
             if self.network_client:
                 self.network_client.stop()
                 self.network_client = None
+            if getattr(self, "embedded_server", None):
+                self.embedded_server.stop()
+                self.embedded_server = None
             pygame.display.quit()
             pygame.quit()
             Log.info("Game stopped, resources released.")
@@ -2312,14 +2338,16 @@ class Game:
             self.draw_2vs2()
         else:
             self.draw_vs()
-        if self.network_client and self.network_client.connection_status == "failed":
-            overlay = pygame.Surface((self.layout_width, self.layout_height), pygame.SRCALPHA)
-            overlay.fill((0, 0, 0, 160))
-            self.screen.blit(overlay, (0, 0))
-            err_text = self.big_font.render("CONNECTION ERROR", True, (255, 50, 50))
-            sub_text = self.font.render("Server unavailable. Local mode.", True, (255, 255, 255))
-            self.screen.blit(err_text, err_text.get_rect(center=(self.layout_width // 2, self.layout_height // 2 - 20)))
-            self.screen.blit(sub_text, sub_text.get_rect(center=(self.layout_width // 2, self.layout_height // 2 + 20)))
+        connection_error = getattr(self, "network_start_error", "") or (
+            self.network_client.connection_error
+            if self.network_client and self.network_client.connection_status == "failed" else ""
+        )
+        if connection_error:
+            message = self.small_font.render(f"Сеть: {connection_error[:100]}", True, (255, 220, 220))
+            banner = pygame.Surface((min(self.layout_width - 20, message.get_width() + 18), 24), pygame.SRCALPHA)
+            banner.fill((105, 25, 35, 220))
+            self.screen.blit(banner, (10, 6))
+            self.screen.blit(message, (18, 10))
 
     def _parse_hex_color(self, color_str):
         if isinstance(color_str, str) and color_str.startswith("#") and len(color_str) == 7:
@@ -2404,16 +2432,28 @@ class Game:
         side_gap = 20
         left_x = max(10, main_x - side_gap - mini_w - info_w)
         right_x = min(self.layout_width - mini_w - info_w - 10, main_x + self.board_width_px + side_gap)
-        count_left = min(8, len(others))
-        count_right = min(8, max(0, len(others) - 8))
-        max_per_side = max(count_left, count_right, 1)
-        available_height = self.layout_height - main_y - 20
-        mini_h = min(150, max(40, available_height // max_per_side))
-        for i, item in enumerate(others):
-            if i < 8:
+        per_side = 4
+        page_size = per_side * 2
+        page_count = max(1, (len(others) + page_size - 1) // page_size)
+        if time.time() - getattr(self, "_network_page_started", 0) >= 5.0:
+            self._network_page = (getattr(self, "_network_page", 0) + 1) % page_count
+            self._network_page_started = time.time()
+        page = getattr(self, "_network_page", 0) % page_count
+        first = page * page_size
+        visible = others[first:first + page_size]
+        max_per_side = max(min(per_side, len(visible)), 1)
+        available_height = max(120, self.layout_height - main_y - 35)
+        mini_h = min(120, max(42, available_height // max_per_side))
+        for i, item in enumerate(visible):
+            if i < per_side:
                 self._draw_other_player(item, left_x, main_y + i * mini_h, mini_h)
-            elif i < 16:
-                self._draw_other_player(item, right_x, main_y + (i - 8) * mini_h, mini_h)
+            else:
+                self._draw_other_player(item, right_x, main_y + (i - per_side) * mini_h, mini_h)
+        if page_count > 1:
+            page_label = self.small_font.render(
+                f"Players {first + 1}-{first + len(visible)} / {len(others)}  (auto page {page + 1}/{page_count})",
+                True, (220, 220, 220))
+            self.screen.blit(page_label, (10, self.layout_height - 22))
 
     def _draw_other_player(self, item, x, y, mini_h):
         kind, payload, pdata = item
@@ -2606,14 +2646,222 @@ class Game:
         self.screen.blit(text_quit, text_quit.get_rect(center=self.btn_quit.center))
 
 
+
+# ================= EMBEDDED LAN SERVER =================
+class _RoomDiscoveryProtocol(asyncio.DatagramProtocol):
+    def __init__(self, server, tcp_port):
+        self.server = server
+        self.tcp_port = tcp_port
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, addr):
+        try:
+            request = json.loads(data.decode("utf-8"))
+            if request.get("action") != "discover" or request.get("app") != "TETRISMP":
+                return
+            room_id = str(request.get("room_id", ""))
+            if room_id not in self.server.rooms:
+                return
+            payload = json.dumps({
+                "app": "TETRISMP", "room_id": room_id, "port": self.tcp_port
+            }).encode("utf-8")
+            self.transport.sendto(payload, addr)
+        except Exception:
+            return
+
+
+class EmbeddedRoomServer:
+    """LAN room host embedded in the game process; no server.py process needed."""
+    def __init__(self, port=8888, discovery_port=8889):
+        self.port = int(port)
+        self.discovery_port = int(discovery_port)
+        self.rooms = {}
+        self.clients = {}
+        self.loop = None
+        self.thread = None
+        self.server = None
+        self.transport = None
+        self.ready = threading.Event()
+        self.error = ""
+
+    def start(self):
+        if self.thread and self.thread.is_alive():
+            return
+        self.thread = threading.Thread(target=self._thread_main, name="Tetris-LAN-Server", daemon=True)
+        self.thread.start()
+        self.ready.wait(2.5)
+        if self.error:
+            raise OSError(self.error)
+
+    def _thread_main(self):
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        try:
+            self.loop.run_until_complete(self._start())
+            self.ready.set()
+            self.loop.run_forever()
+        except Exception as exc:
+            self.error = str(exc)
+            self.ready.set()
+        finally:
+            try:
+                self.loop.run_until_complete(self._cleanup())
+            except Exception:
+                pass
+            self.loop.close()
+
+    async def _start(self):
+        try:
+            self.server = await asyncio.start_server(self._handle_client, "0.0.0.0", self.port)
+        except OSError:
+            # If the preferred port is occupied, let the OS allocate a free TCP port.
+            self.server = await asyncio.start_server(self._handle_client, "0.0.0.0", 0)
+        sockets = self.server.sockets or []
+        if sockets:
+            self.port = sockets[0].getsockname()[1]
+        transport, _ = await self.loop.create_datagram_endpoint(
+            lambda: _RoomDiscoveryProtocol(self, self.port),
+            local_addr=("0.0.0.0", self.discovery_port),
+            allow_broadcast=True,
+        )
+        self.transport = transport
+
+    async def _handle_client(self, reader, writer):
+        client_id = uuid.uuid4().hex[:12]
+        self.clients[client_id] = writer
+        try:
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                try:
+                    msg = json.loads(line.decode("utf-8"))
+                    await self._process(client_id, msg)
+                except Exception as exc:
+                    await self._send(client_id, {"action": "error", "message": str(exc)})
+        finally:
+            for room_id, room in list(self.rooms.items()):
+                removed = [pid for pid, p in room["players"].items() if p.get("connection_id") == client_id]
+                for pid in removed:
+                    room["players"].pop(pid, None)
+                    room["state"].pop(pid, None)
+                if not room["players"]:
+                    self.rooms.pop(room_id, None)
+                elif removed:
+                    await self._broadcast(room_id, {"action": "player_left", "players": room["players"]})
+            self.clients.pop(client_id, None)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def _send(self, client_id, msg):
+        writer = self.clients.get(client_id)
+        if writer:
+            try:
+                writer.write((json.dumps(msg) + "\n").encode("utf-8"))
+                await writer.drain()
+            except (ConnectionError, OSError):
+                pass
+
+    async def _broadcast(self, room_id, msg):
+        room = self.rooms.get(room_id)
+        if not room:
+            return
+        ids = {p["connection_id"] for p in room["players"].values()}
+        for cid in ids:
+            await self._send(cid, msg)
+
+    async def _process(self, cid, msg):
+        action = msg.get("action")
+        room_id = str(msg.get("room_id", ""))
+        if action == "create_room":
+            if room_id in self.rooms:
+                await self._send(cid, {"action": "error", "message": f'Комната "{room_id}" уже существует'})
+                return
+            self.rooms[room_id] = {"host": cid, "players": {}, "state": {}}
+            await self._register_and_reply(cid, room_id, msg.get("player_info", {}), "room_created", True)
+        elif action == "join_room":
+            room = self.rooms.get(room_id)
+            if not room:
+                await self._send(cid, {"action": "error", "message": "Комната не найдена"})
+                return
+            if len(room["players"]) + len(msg.get("player_info", {})) > 17:
+                await self._send(cid, {"action": "error", "message": "Комната переполнена (макс. 17 игроков)."})
+                return
+            await self._register_and_reply(cid, room_id, msg.get("player_info", {}), "room_joined", False)
+            await self._broadcast(room_id, {"action": "player_joined", "players": room["players"]})
+        elif action == "update_state":
+            room = self.rooms.get(room_id)
+            if not room:
+                return
+            changed = False
+            for local_id, state in msg.get("state", {}).items():
+                gid = f"{cid}:{local_id}"
+                if gid in room["players"] and room["state"].get(gid) != state:
+                    room["state"][gid] = state
+                    changed = True
+            if changed:
+                for target in {p["connection_id"] for p in room["players"].values()}:
+                    prefix = f"{target}:"
+                    remote = {k: v for k, v in room["state"].items() if not k.startswith(prefix)}
+                    await self._send(target, {"action": "state_update", "state": remote})
+
+    async def _register_and_reply(self, cid, room_id, player_info, action, is_host):
+        room = self.rooms[room_id]
+        your_ids = {}
+        for local_id, info in player_info.items():
+            gid = f"{cid}:{local_id}"
+            room["players"][gid] = {
+                "client_id": info.get("client_id", cid), "connection_id": cid,
+                "local_id": local_id,
+                "nickname": info.get("nickname", f"Player {local_id}"),
+                "color": info.get("color", "#FFFFFF"),
+                "is_spectator": info.get("is_spectator", False)
+            }
+            your_ids[str(local_id)] = gid
+        await self._send(cid, {
+            "action": action, "room_id": room_id, "is_host": is_host,
+            "is_spectator": False, "your_player_ids": your_ids, "players": room["players"]
+        })
+
+    async def _cleanup(self):
+        if self.transport:
+            self.transport.close()
+            self.transport = None
+        if self.server:
+            self.server.close()
+            self.server = None
+        for writer in list(self.clients.values()):
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    def stop(self):
+        if self.loop and self.loop.is_running():
+            try:
+                asyncio.run_coroutine_threadsafe(self._cleanup(), self.loop).result(timeout=2)
+            except Exception:
+                pass
+            self.loop.call_soon_threadsafe(self.loop.stop)
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=2)
+
+
 # ================= NETWORK CLIENT =================
 class NetworkClient:
     def __init__(self, host: str, port: int, room_name: str, is_host: bool,
-                 player_info: Dict[str, Any], client_id: Optional[str] = None):
+                 player_info: Dict[str, Any], client_id: Optional[str] = None,
+                 auto_discover: bool = False):
         self.host = host
         self.port = port
         self.room_name = room_name
         self.is_host = is_host
+        self.auto_discover = bool(auto_discover)
         self.player_info = player_info
         self.client_id = client_id or uuid.uuid4().hex[:8]
         self.room_id: Optional[str] = None
@@ -2639,6 +2887,10 @@ class NetworkClient:
 
     async def _connect_and_listen(self) -> None:
         try:
+            if self.auto_discover and not self.is_host:
+                discovered = await self._discover_room()
+                if discovered:
+                    self.host, self.port = discovered
             self._reader, self._writer = await asyncio.open_connection(self.host, self.port)
             self.connection_status = "connected"
             if self.is_host:
@@ -2672,6 +2924,39 @@ class NetworkClient:
             self._running = False
             if self._writer:
                 self._writer.close()
+
+    async def _discover_room(self):
+        """Find the requested LAN room by UDP broadcast, avoiding manual IP entry."""
+        loop = asyncio.get_running_loop()
+        found = loop.create_future()
+        class Listener(asyncio.DatagramProtocol):
+            def connection_made(inner, transport):
+                inner.transport = transport
+                request = json.dumps({"app": "TETRISMP", "action": "discover",
+                                      "room_id": self.room_name}).encode("utf-8")
+                for target in ("255.255.255.255", "127.0.0.1"):
+                    try:
+                        transport.sendto(request, (target, 8889))
+                    except OSError:
+                        pass
+            def datagram_received(inner, data, addr):
+                try:
+                    response = json.loads(data.decode("utf-8"))
+                    if response.get("app") == "TETRISMP" and response.get("room_id") == self.room_name:
+                        if not found.done():
+                            found.set_result((addr[0], int(response.get("port", self.port))))
+                except Exception:
+                    pass
+        transport = None
+        try:
+            transport, _ = await loop.create_datagram_endpoint(
+                Listener, local_addr=("0.0.0.0", 0), allow_broadcast=True)
+            return await asyncio.wait_for(found, timeout=1.5)
+        except (asyncio.TimeoutError, OSError):
+            return None
+        finally:
+            if transport:
+                transport.close()
 
     def _process_message(self, msg: Dict[str, Any]) -> None:
         action = msg.get("action")

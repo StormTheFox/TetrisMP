@@ -1,2 +1,3 @@
-# TetrisMP
-Тетрис на python/C#. Основываясь на [ТЗ](https://github.com/StormTheFox/TetrisMP/blob/main/ТЗ%20к%20тетрису.md), нужно написать скрипт на C# и на Python
+Просто бесполезный тетрис. Это мой курсач. Я хз почему он на github, но полагаю, вы можете спереть его
+
+Just useless tetris game. It's my coursework. IDFK why I did put it on github tbh, but if you want, you can help me to make it better - or make your version

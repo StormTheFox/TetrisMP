@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 import tkinter as tk
 from tkinter import ttk, colorchooser, messagebox, filedialog, simpledialog
@@ -880,8 +881,8 @@ class TetrisSetup:
 
         self.root = tk.Toplevel(parent)
         self.root.title(f"Tetris MP - Setup ({self.current_user})")
-        self.root.geometry("1400x950")
-        self.root.minsize(1000, 400)
+        self.root.geometry("1280x800")
+        self.root.minsize(980, 600)
         self.root.resizable(True, True)
         self.root.configure(bg="#000")
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
@@ -953,17 +954,22 @@ class TetrisSetup:
         if mode in ["lan", "online"]:
             self.room_name_container.pack(fill="x", pady=10, before=self.bottom_frame)
             self.host_join_frame.pack(fill="x", pady=(0, 5))
+            if mode == "lan":
+                # LAN clients discover the host by room name; no manual IP entry.
+                self.server_host_label.pack_forget()
+                self.server_host_entry.pack_forget()
+            else:
+                self.server_host_label.pack(side="left", padx=(15, 5))
+                self.server_host_entry.pack(side="left", padx=5)
         else:
             self.room_name_container.pack_forget()
             self.host_join_frame.pack_forget()
 
     def on_game_mode_change(self):
         mode = self.game_mode.get()
-        for w in (self.room_name_container, self.ml_container, self.ts_container):
+        for w in (self.ml_container, self.ts_container):
             w.pack_forget()
-        if mode in ["lan", "global"]:
-            self.room_name_container.pack(fill="x", pady=10, before=self.bottom_frame)
-        elif mode == "self_learning":
+        if mode == "self_learning":
             self.ml_container.pack(fill="x", pady=10, before=self.bottom_frame)
         elif mode == "teacher_student":
             self.ts_container.pack(fill="x", pady=10, before=self.bottom_frame)
@@ -974,10 +980,27 @@ class TetrisSetup:
             self.player_ai_type[2].set("Student")
             for p in range(1, 3):
                 self.update_player_state(p)
+        self.on_network_mode_change()
 
     def setup_ui(self):
-        main = tk.Frame(self.root, bg=self.colors["bg"])
-        main.pack(fill="both", expand=True, padx=20, pady=20)
+        shell = tk.Frame(self.root, bg=self.colors["bg"])
+        shell.pack(fill="both", expand=True)
+        scroll_canvas = tk.Canvas(shell, bg=self.colors["bg"], highlightthickness=0)
+        scroll_bar = ttk.Scrollbar(shell, orient="vertical", command=scroll_canvas.yview)
+        scroll_canvas.configure(yscrollcommand=scroll_bar.set)
+        scroll_bar.pack(side="right", fill="y")
+        scroll_canvas.pack(side="left", fill="both", expand=True)
+        main = tk.Frame(scroll_canvas, bg=self.colors["bg"])
+        main_window = scroll_canvas.create_window((0, 0), window=main, anchor="nw")
+        def _sync_scroll_region(_event=None):
+            scroll_canvas.configure(scrollregion=scroll_canvas.bbox("all"))
+            scroll_canvas.itemconfigure(main_window, width=scroll_canvas.winfo_width())
+        main.bind("<Configure>", _sync_scroll_region)
+        scroll_canvas.bind("<Configure>", _sync_scroll_region)
+        def _wheel(event):
+            scroll_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        scroll_canvas.bind_all("<MouseWheel>", _wheel)
+        main.configure(padx=20, pady=20)
 
         title = tk.Label(main, text="TETRIS SETUP", font=Font(family="Helvetica", size=24, weight="bold"),
                          bg=self.colors["bg"], fg=self.colors["accent"])
@@ -1080,47 +1103,11 @@ class TetrisSetup:
         for p in range(1, 5):
             self.update_player_state(p)
 
-        # --- НОВОЕ: Input Settings Table ---
-        input_frame = tk.LabelFrame(main, text="Input Settings", bg=self.colors["frame_bg"], fg=self.colors["text"],
-                                    font=("Helvetica", 12, "bold"), padx=15, pady=10)
-        input_frame.pack(fill="x", pady=(20, 0))
-
-        input_headers = ["Player", "Use Gamepad", "Gamepad", "Hold", "Rotate", "Left", "Right", "Hard Drop", "Soft Drop", "Menu/Start"]
-        for col, h in enumerate(input_headers):
-            tk.Label(input_frame, text=h, bg=self.colors["frame_bg"], fg=self.colors["accent"],
-                     font=("Helvetica", 9, "bold")).grid(row=0, column=col, padx=5, pady=5)
-
-        actions = ["hold", "rotate", "left", "right", "hard_drop", "soft_drop", "menu"]
-
-        for p in range(1, 5):
-            # Player label
-            tk.Label(input_frame, text=f"Player {p}", bg=self.colors["frame_bg"], fg=self.colors["text"],
-                     font=("Helvetica", 10, "bold")).grid(row=p, column=0, padx=5, pady=5)
-
-            # Use Gamepad checkbox
-            cb = tk.Checkbutton(input_frame, variable=self.player_input_types[p],
-                               onvalue="gamepad", offvalue="keyboard",
-                               bg=self.colors["frame_bg"],
-                               command=lambda pl=p: self._on_input_type_toggle(pl))
-            cb.grid(row=p, column=1, padx=5, pady=5)
-            self.input_checkboxes[p] = cb
-
-            # Gamepad selection dropdown
-            gp_var = tk.StringVar(self.root)
-            gp_menu = tk.OptionMenu(input_frame, gp_var, "No gamepad")
-            gp_menu.config(bg="#222", fg="white", width=15, state="disabled")
-            gp_menu.grid(row=p, column=2, padx=5, pady=5)
-            self.input_gamepad_menus[p] = (gp_var, gp_menu)
-
-            # Action buttons
-            self.input_buttons[p] = {}
-            for col_idx, action in enumerate(actions, start=3):
-                btn_text = self._get_button_text(p, action)
-                btn = tk.Button(input_frame, text=btn_text, bg="#0f3460", fg="white",
-                               font=("Helvetica", 8), width=10,
-                               command=lambda pl=p, act=action: self._on_input_button_click(pl, act))
-                btn.grid(row=p, column=col_idx, padx=3, pady=5)
-                self.input_buttons[p][action] = btn
+        # Input bindings live in a separate window to keep the main setup compact.
+        input_frame = tk.Frame(main, bg=self.colors["bg"])
+        input_frame.pack(fill="x", pady=(8, 0))
+        tk.Button(input_frame, text="Input / key bindings…", bg="#0f3460", fg="white",
+                  font=("Helvetica", 10, "bold"), command=self.open_input_settings).pack(anchor="w")
 
         # --- Room Name ---
         self.room_name_container = tk.Frame(main, bg=self.colors["bg"])
@@ -1129,8 +1116,9 @@ class TetrisSetup:
         self.room_name_entry = tk.Entry(self.room_name_container, textvariable=self.room_name_var,
                                         bg="#222", fg=self.colors["text"], font=("Helvetica", 12), width=20)
         self.room_name_entry.pack(side="left", padx=5)
-        tk.Label(self.room_name_container, text="Host:", bg=self.colors["bg"], fg=self.colors["text"],
-                 font=("Helvetica", 12, "bold")).pack(side="left", padx=(15, 5))
+        self.server_host_label = tk.Label(self.room_name_container, text="Server:", bg=self.colors["bg"], fg=self.colors["text"],
+                                           font=("Helvetica", 12, "bold"))
+        self.server_host_label.pack(side="left", padx=(15, 5))
         self.server_host_entry = tk.Entry(self.room_name_container, textvariable=self.server_host_var,
                                           bg="#222", fg=self.colors["text"], font=("Helvetica", 12), width=15)
         self.server_host_entry.pack(side="left", padx=5)
@@ -1196,6 +1184,51 @@ class TetrisSetup:
 
         self.on_game_mode_change()
         self.on_network_mode_change()
+
+    def open_input_settings(self):
+        win = tk.Toplevel(self.root)
+        win.title("Input settings")
+        win.geometry("1120x360")
+        win.minsize(820, 280)
+        win.configure(bg=self.colors["bg"])
+        win.transient(self.root)
+        outer = tk.Frame(win, bg=self.colors["bg"])
+        outer.pack(fill="both", expand=True, padx=12, pady=12)
+        canvas = tk.Canvas(outer, bg=self.colors["bg"], highlightthickness=0)
+        xbar = ttk.Scrollbar(outer, orient="horizontal", command=canvas.xview)
+        canvas.configure(xscrollcommand=xbar.set)
+        xbar.pack(side="bottom", fill="x")
+        canvas.pack(side="top", fill="both", expand=True)
+        frame = tk.Frame(canvas, bg=self.colors["frame_bg"])
+        canvas.create_window((0, 0), window=frame, anchor="nw")
+        frame.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        headers = ["Player", "Use gamepad", "Gamepad", "Hold", "Rotate", "Left", "Right", "Hard drop", "Soft drop", "Menu/Start"]
+        for col, header in enumerate(headers):
+            tk.Label(frame, text=header, bg=self.colors["frame_bg"], fg=self.colors["accent"],
+                     font=("Helvetica", 9, "bold")).grid(row=0, column=col, padx=5, pady=5)
+        actions = ["hold", "rotate", "left", "right", "hard_drop", "soft_drop", "menu"]
+        for player in range(1, 5):
+            tk.Label(frame, text=f"Player {player}", bg=self.colors["frame_bg"], fg=self.colors["text"]).grid(row=player, column=0, padx=5, pady=5)
+            cb = tk.Checkbutton(frame, variable=self.player_input_types[player], onvalue="gamepad",
+                                offvalue="keyboard", bg=self.colors["frame_bg"],
+                                command=lambda pl=player: self._on_input_type_toggle(pl))
+            cb.grid(row=player, column=1, padx=5, pady=5)
+            self.input_checkboxes[player] = cb
+            gp_var = tk.StringVar(win)
+            gp_menu = tk.OptionMenu(frame, gp_var, "No gamepad")
+            gp_menu.config(bg="#222", fg="white", width=15, state="disabled")
+            gp_menu.grid(row=player, column=2, padx=5, pady=5)
+            self.input_gamepad_menus[player] = (gp_var, gp_menu)
+            self.input_buttons[player] = {}
+            for col, action in enumerate(actions, start=3):
+                btn = tk.Button(frame, text=self._get_button_text(player, action), bg="#0f3460", fg="white",
+                                font=("Helvetica", 8), width=10,
+                                command=lambda pl=player, act=action: self._on_input_button_click(pl, act))
+                btn.grid(row=player, column=col, padx=3, pady=5)
+                self.input_buttons[player][action] = btn
+        for player in range(1, 5):
+            self._on_input_type_toggle(player)
+        tk.Button(win, text="Close", command=win.destroy, bg="#333", fg="white").pack(pady=(0, 8))
 
     def _get_button_text(self, player_id: int, action: str) -> str:
         """Получить текст для кнопки ввода"""
@@ -1273,6 +1306,8 @@ class TetrisSetup:
 
     def _update_gamepad_dropdown(self, player_id: int):
         """Обновить dropdown с доступными геймпадами"""
+        if player_id not in self.input_gamepad_menus:
+            return
         gp_var, gp_menu = self.input_gamepad_menus[player_id]
         available = self._get_available_gamepads()
         
@@ -1304,15 +1339,19 @@ class TetrisSetup:
     def _update_input_row(self, player_id: int):
         """Обновить состояние виджетов в строке игрока"""
         input_type = self.player_input_types[player_id].get()
+        if player_id not in self.input_gamepad_menus:
+            return
         gp_var, gp_menu = self.input_gamepad_menus[player_id]
         available = self._get_available_gamepads()
         if not available:
             self.player_input_types[player_id].set("keyboard")
             self.player_assigned_gamepads[player_id] = None
             input_type = "keyboard"
-            self.input_checkboxes[player_id].config(state="disabled")
+            if player_id in self.input_checkboxes:
+                self.input_checkboxes[player_id].config(state="disabled")
         else:
-            self.input_checkboxes[player_id].config(state="normal")
+            if player_id in self.input_checkboxes:
+                self.input_checkboxes[player_id].config(state="normal")
         
         if input_type == "keyboard":
             # Клавиатура: кнопки активны, dropdown отключен
